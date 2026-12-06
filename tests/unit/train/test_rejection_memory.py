@@ -150,11 +150,12 @@ class _Server:
 
     def __init__(self, target, tmp_path, honor_dump_from=True):
         self.target, self.tmp_path, self.honor = target, tmp_path, honor_dump_from
-        self.requests = []
+        self.requests, self.extra = [], []
 
     def fetch(self, requests):
         out = []
-        for prompt, params in requests:
+        for prompt, params, *extra in requests:
+            self.extra.append(extra[0] if extra else {})
             start = params["dump_from"] if self.honor else 0
             if self.honor == "block":  # SuffixHiddenStatesConnector, block size 4
                 start -= start % 4
@@ -223,7 +224,8 @@ def test_masked_branch_features_equal_independent_forwards(
     assert params == {"dump_from": 7, "branches": [[4, 2], [7, 1], [7, 3]]}
 
 
-def test_masked_requests_fit_the_prompt_budget(target, tmp_path):
+@pytest.mark.parametrize("fresh", [False, True])
+def test_masked_requests_fit_the_prompt_budget(target, tmp_path, fresh):
     # budget 11: [4, 2] + [7, 1] (7 committed + 3), then [7, 3] (7 + 3)
     features = ExtractedBranchFeatures(
         "http://unused",
@@ -231,6 +233,7 @@ def test_masked_requests_fit_the_prompt_budget(target, tmp_path):
         len(_LAYERS),
         masked=True,
         max_prompt_tokens=11,
+        fresh_masked=fresh,
         transport=_Server(target, tmp_path),
     )
     rows = features(_SEQ, _BRANCHES)
@@ -238,6 +241,9 @@ def test_masked_requests_fit_the_prompt_budget(target, tmp_path):
         torch.testing.assert_close(got, _oracle(target, _SEQ, branch))
     prompts = [prompt for prompt, _ in features.transport.requests]
     assert prompts == [_SEQ[:7] + [11, 12, 50], _SEQ[:7] + [51, 52, 53]]
+    # fresh: each masked request skips the prefix cache, a salt of its own
+    salts = [extra.get("cache_salt") for extra in features.transport.extra]
+    assert len(set(salts)) == 2 if fresh else salts == [None, None]
     with pytest.raises(ValueError, match="prompt budget"):
         ExtractedBranchFeatures(
             "http://unused",

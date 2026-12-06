@@ -28,12 +28,14 @@ When the target rejects a block at position `fork`, the drafts it rejected are n
 
 Branch features are extracted in one of two ways:
 
-| Mode                       | Requests                                                                                                            | Targets                         | Server                               |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------ |
-| per branch (default)       | one per branch, `committed[:fork] + branch`, prefix-cached                                                          | any model vLLM serves           | default attention backend            |
-| masked (`--memory-masked`) | one per document (split to fit the server's context): the sequence then its branches, each masked to its own prefix | Qwen3 (`Qwen3ForBranchPrefill`) | `--attention-backend FLEX_ATTENTION` |
+| Mode                       | Requests                                                                                                            | Targets                                                             | Server                                                        |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------- |
+| per branch (default)       | one per branch, `committed[:fork] + branch`, prefix-cached                                                          | any model vLLM serves                                               | default attention backend                                     |
+| masked (`--memory-masked`) | one per document (split to fit the server's context): the sequence then its branches, each masked to its own prefix | Qwen3 (`Qwen3ForBranchPrefill`), Qwen4 (`Qwen4ExpForBranchPrefill`) | Qwen3: `--attention-backend FLEX_ATTENTION`; Qwen4: see below |
 
-Both save only the branch rows (the `kv_transfer_params.dump_from` field). Masked extraction makes branch extraction 2-4x cheaper; with `--memory-lookahead` (extract a batch's branches while the previous step trains) and the server on its own GPU, both are hidden behind training. Targets with recurrent layers (e.g. gated delta-net hybrids) are not yet supported in masked mode.
+Both save only the branch rows (the `kv_transfer_params.dump_from` field). Masked extraction makes branch extraction 2-4x cheaper for Qwen3; with `--memory-lookahead` (extract a batch's branches while the previous step trains) and the server on its own GPU, both are hidden behind training.
+
+Targets with recurrent layers (gated delta-net hybrids such as Qwen4) cache their state only every few hundred tokens, so a per-branch request recomputes up to that many committed tokens: on Qwen4-35B-A3B, 256 branches of a 3,000-token document take 40 s. A masked request computes them all in one forward of about twice a plain request's cost; the trainer then sends it without the prefix cache (a `cache_salt` per request), since the branches start from recurrent states inside the committed tokens.
 
 ### Extraction Server
 
@@ -41,7 +43,8 @@ Serve with `scripts/launch_vllm.py`, which needs [`hs_connectors`](https://githu
 
 - The default `file` backend serves with `SuffixHiddenStatesConnector`, which honors `dump_from` (and otherwise saves the same files as vLLM's `ExampleHiddenStatesConnector`; `--stock-hidden-states-connector` selects the latter).
 - For masked mode, set `HS_CONNECTORS_BRANCH_PREFILL=1` in the server's environment: `hs_connectors` then registers `Qwen3ForBranchPrefill` with vLLM (its `vllm.general_plugins` entry point does nothing otherwise). Pass it with `--hf-overrides '{"architectures": ["Qwen3ForBranchPrefill"]}' --attention-backend FLEX_ATTENTION` after `--`.
-- Use `--block-size 16` so branch requests reuse the prefix cache at fine granularity.
+- For masked mode on Qwen4, pass `--hf-overrides '{"architectures": ["Qwen4ExpForBranchPrefill"]}' --enforce-eager --max-num-batched-tokens <max-model-len>` after `--` (a masked request must run in one forward). Qwen4 extraction also needs vLLM to capture its auxiliary hidden states (vllm-project/vllm#66787) and to allow `extract_hidden_states` for it.
+- Use `--block-size 16` so branch requests reuse the prefix cache at fine granularity (attention-only targets).
 
 ## Key Parameters
 

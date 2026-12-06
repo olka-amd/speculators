@@ -813,6 +813,19 @@ def main(cfg: TrainConfig):  # noqa: C901
     maybe_destroy_distributed()
 
 
+_ATTENTION_LAYER_TYPES = {"full_attention", "sliding_attention", "attention"}
+
+
+def _has_recurrent_layers(model: str) -> bool:
+    """Whether the target has non-attention (recurrent) layers, e.g. gated
+    delta-nets. Reads the raw config: the model type may be one only vLLM knows."""
+    config, _ = PretrainedConfig.get_config_dict(model)
+    layer_types = config.get("layer_types") or config.get("text_config", {}).get(
+        "layer_types", []
+    )
+    return any(t not in _ATTENTION_LAYER_TYPES for t in layer_types)
+
+
 def _simulated_memory(args, draft_model):
     """DNeo rejection memory from simulated speculative rounds (--simulated-memory),
     its features from the extraction server that serves the context features."""
@@ -837,6 +850,7 @@ def _simulated_memory(args, draft_model):
         len(draft_model.target_layer_ids),
         concurrency=args.memory_concurrency,
         masked=args.memory_masked,
+        fresh_masked=_has_recurrent_layers(args.verifier_name_or_path),
     )
     return SimulatedMemory(
         features,

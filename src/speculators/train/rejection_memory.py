@@ -31,6 +31,7 @@ import logging
 import multiprocessing as mp
 import threading
 import time
+import uuid
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,9 +107,12 @@ class ExtractedBranchFeatures:
         max_prompt_tokens: masked requests' prompt budget: a sequence's branches
             are split across requests that fit it. Default: the server's
             ``max_model_len`` (from ``/models``) less the generated token.
-        transport: sends ``[(prompt ids, kv_transfer_params), ...]`` and returns,
-            per request, ``(dump path, seconds to response, seconds to dump
-            ready)``; default ``_ProcessTransport``.
+        fresh_masked: masked requests skip the prefix cache (a ``cache_salt``
+            each): a target with recurrent layers recomputes the committed tokens
+            in the masked forward (its branches start from states inside them).
+        transport: sends ``[(prompt ids, kv_transfer_params[, extra body]), ...]``
+            and returns, per request, ``(dump path, seconds to response, seconds
+            to dump ready)``; default ``_ProcessTransport``.
     """
 
     def __init__(
@@ -121,10 +125,11 @@ class ExtractedBranchFeatures:
         timeout: float = 600.0,
         masked: bool = False,
         max_prompt_tokens: int | None = None,
+        fresh_masked: bool = False,
         transport=None,
     ):
         self.num_layers = num_layers
-        self.masked = masked
+        self.masked, self.fresh_masked = masked, fresh_masked
         if masked and max_prompt_tokens is None and transport is None:
             max_prompt_tokens = _server_max_model_len(endpoint, model, timeout) - 1
         self.max_prompt_tokens = max_prompt_tokens
@@ -185,15 +190,18 @@ class ExtractedBranchFeatures:
         """One ``[len(branch), num_layers, hidden]`` tensor per branch, in order."""
         if not branches:
             return []
+        requests: list[tuple]  # (prompt, kv_transfer_params[, extra body])
         if self.masked:
             groups = self._masked_groups(branches)
             requests = [self._masked_request(sequence, g) for g in groups]
+            if self.fresh_masked:
+                requests = [(*r, {"cache_salt": uuid.uuid4().hex}) for r in requests]
         else:
             groups = [[b] for b in branches]
             requests = [self._request(sequence, b) for b in branches]
         results = self.transport.fetch(requests)
         out, timings = [], []
-        for group, (prompt, _), (path, t_resp, t_ready) in zip(
+        for group, (prompt, *_), (path, t_resp, t_ready) in zip(
             groups, requests, results, strict=True
         ):
             t0 = time.perf_counter()
@@ -336,7 +344,7 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
     loop = asyncio.get_running_loop()
     async with httpx.AsyncClient(timeout=request_timeout, limits=limits) as client:
 
-        async def one(prompt, params):
+        async def one(prompt, params, extra=None):
             async with slots:
                 t0 = time.perf_counter()
                 body = {
@@ -344,6 +352,7 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
                     "prompt": prompt,
                     "max_tokens": 1,
                     "kv_transfer_params": params,
+                    **(extra or {}),
                 }
                 url = endpoint.rstrip("/") + "/completions"
                 response = await _post(client, url, body)
@@ -364,7 +373,7 @@ async def _transport_loop(endpoint, model, concurrency, request_timeout, jobs, r
 
         async def run(job, requests):
             try:
-                out = await asyncio.gather(*(one(p, d) for p, d in requests))
+                out = await asyncio.gather(*(one(*r) for r in requests))
                 results.put((job, out))
             except Exception as e:  # noqa: BLE001 - reported to the trainer
                 results.put((job, f"{type(e).__name__}: {e}"))

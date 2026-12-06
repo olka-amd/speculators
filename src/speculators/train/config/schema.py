@@ -260,7 +260,8 @@ class DataArgs(_Group):
         "installed and HS_CONNECTORS_BRANCH_PREFILL=1, Qwen3 targets served with "
         "--hf-overrides "
         '\'{"architectures": ["Qwen3ForBranchPrefill"]}\' --attention-backend '
-        "FLEX_ATTENTION.",
+        "FLEX_ATTENTION, Qwen4 targets with Qwen4ExpForBranchPrefill (see the DNeo "
+        "docs).",
     )
     memory_anchors: Literal["walk", "sampled"] = Field(
         default="walk",

@@ -1,13 +1,18 @@
 """DNeo plugin: server-side support for DNeo rejection-memory training.
 
 With ``HS_CONNECTORS_BRANCH_PREFILL=1`` in the server's environment it registers
-``Qwen3ForBranchPrefill``, the branch prefill of masked extraction
-(``--memory-masked``). Without it, it imports nothing and leaves vLLM's model
-registry untouched."""
+the branch prefill models of masked extraction (``--memory-masked``):
+``Qwen3ForBranchPrefill`` and ``Qwen4ExpForBranchPrefill``. Without it, it
+imports nothing and leaves vLLM's model registry untouched."""
 
 import os
 
 BRANCH_PREFILL_ENV = "HS_CONNECTORS_BRANCH_PREFILL"
+
+_MODELS = {
+    "Qwen3ForBranchPrefill": "branch_prefill:Qwen3ForBranchPrefill",
+    "Qwen4ExpForBranchPrefill": "qwen4_branch_prefill:Qwen4ExpForBranchPrefill",
+}
 
 
 def register() -> None:
@@ -15,8 +20,13 @@ def register() -> None:
         return
     from vllm import ModelRegistry  # noqa: PLC0415
 
-    if "Qwen3ForBranchPrefill" not in ModelRegistry.get_supported_archs():
-        ModelRegistry.register_model(
-            "Qwen3ForBranchPrefill",
-            "hs_connectors.plugins.dneo.branch_prefill:Qwen3ForBranchPrefill",
-        )
+    supported = ModelRegistry.get_supported_archs()
+    for arch, target in _MODELS.items():
+        if arch not in supported:
+            ModelRegistry.register_model(arch, f"{__name__}.{target}")
+    # the in-tree model's config hook, under the new architecture name
+    from vllm.model_executor.models import config  # noqa: PLC0415
+
+    hook = config.MODELS_CONFIG_MAP.get("Qwen4ExpForConditionalGeneration")
+    if hook is not None:
+        config.register_model_config("Qwen4ExpForBranchPrefill", hook)
